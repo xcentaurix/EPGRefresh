@@ -477,6 +477,9 @@ class EPGRefresh:
 			self.isWakeupRefresh = False
 
 	def refresh(self):
+		# A queued callback may arrive after the scan has released its adapter.
+		if not self.isrunning or self.refreshAdapter is None:
+			return
 		if self.doStopRunningRefresh:
 			self.cleanUp()
 			return

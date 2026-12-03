@@ -80,6 +80,9 @@ class EPGRefreshTimerEntry(timer.TimerEntry):
 		return True
 
 	def resetState(self):
+		# A clock rollback must not replay completed scan steps or finish callbacks.
+		if self.state == self.StateEnded and not self.repeated:
+			return
 		self.state = self.StateWaiting
 		self.cancelled = False
 		self.timeChanged()
