@@ -35,6 +35,9 @@ from .OrderedSet import OrderedSet
 # Configuration
 from Components.config import config
 
+# Background jobs (AutoTimer runs as one)
+from Components.Task import job_manager
+
 # MessageBox
 from Screens.MessageBox import MessageBox
 from Tools import Notifications
@@ -44,6 +47,10 @@ from . import _, ENDNOTIFICATIONID
 from .MainPictureAdapter import MainPictureAdapter
 from .PipAdapter import PipAdapter
 from .RecordAdapter import RecordAdapter
+
+# Wait for the AutoTimer job (seconds): poll interval and upper limit
+AUTOTIMER_POLL_INTERVAL = 2
+AUTOTIMER_MAX_WAIT = 600
 
 # Path to configuration
 CONFIG = "/etc/enigma2/epgrefresh.xml"
@@ -77,7 +84,10 @@ class EPGRefresh:
 		self.readConfiguration()
 
 	def _initFinishTodos(self):
-		self.finishTodos = [self._ToDoCallAutotimer, self._ToDoAutotimerCalled, self._callFinishNotifiers, self.finish]
+		self.jobsBeforeAutotimer = None
+		self.autotimerJobs = []
+		self.autotimerWaitDeadline = 0
+		self.finishTodos =[self._ToDoCallAutotimer, self._ToDoAutotimerCalled, self._callFinishNotifiers, self.finish]
 
 	def addFinishNotifier(self, notifier):
 		if not callable(notifier):
@@ -408,6 +418,11 @@ class EPGRefresh:
 					from Plugins.Extensions.AutoTimer.AutoTimer import AutoTimer
 					autotimer = AutoTimer()
 
+				# AutoTimer.parseEPG() only queues its work as a background job (Components.Task) and returns at once,
+				# so the deferred below fires long before the search is done. Remember the jobs that exist now to find
+				# the AutoTimer job afterwards and wait for it in _ToDoAutotimerCalled().
+				self.jobsBeforeAutotimer = list(job_manager.getPendingJobs())
+
 				# Parse EPG
 				deferred = autotimer.parseEPGAsync(simulateOnly=False)
 				deferred.addCallback(self._nextTodo)
@@ -436,14 +451,31 @@ class EPGRefresh:
 #				Notifications.AddPopup(_("Found a total of %d matching Events.\n%d Timer were added and\n%d modified,\n%d conflicts encountered,\n%d similars added.") \
 #					% (ret[0], ret[1], ret[2], len(ret[4]), len(ret[5])),
 #					MessageBox.TYPE_INFO, 10)
-		# Add a delay to ensure AutoTimer has time to complete processing
-		# especially important when waking from deep standby
+		# The deferred fires as soon as AutoTimer has queued its job, not when the job is done.
+		# Wait for the job to finish, otherwise the receiver may be shut down (see finish()) in the middle of the AutoTimer search.
+		before = self.jobsBeforeAutotimer
+		self.jobsBeforeAutotimer = None
+		# no snapshot: AutoTimer was not started, so there is nothing to wait for
+		self.autotimerJobs = [] if before is None else [job for job in job_manager.getPendingJobs() if job not in before]
+		self.autotimerWaitDeadline = int(time()) + AUTOTIMER_MAX_WAIT
 		print("[EPGRefresh] Debug: Waiting for AutoTimer to complete...")
-		epgrefreshtimer.add(EPGRefreshTimerEntry(
-			int(time()) + 5,
-			self._nextTodo,
-			nocheck=True)
-		)
+		self._waitForAutotimer()
+
+	def _waitForAutotimer(self):
+		pending = [job for job in job_manager.getPendingJobs() if job in self.autotimerJobs]
+		if pending and int(time()) < self.autotimerWaitDeadline:
+			epgrefreshtimer.add(EPGRefreshTimerEntry(
+				int(time()) + AUTOTIMER_POLL_INTERVAL,
+				self._waitForAutotimer,
+				nocheck=True)
+			)
+			return
+		if pending:
+			print("[EPGRefresh] Debug: AutoTimer did not complete in %d seconds, continuing" % AUTOTIMER_MAX_WAIT)
+		else:
+			print("[EPGRefresh] Debug: AutoTimer completed")
+		self.autotimerJobs = []
+		self._nextTodo()
 
 	def _callFinishNotifiers(self, *args, **kwargs):
 		for notifier in list(self.finishNotifiers.keys()):
